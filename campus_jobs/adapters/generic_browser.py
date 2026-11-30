@@ -32,6 +32,10 @@ NAVIGATION_TITLES = {
     "实习生招聘",
     "社会招聘",
     "了解我们",
+    "了解更多",
+    "公司简介",
+    "校招岗位",
+    "q&a",
     "了解海尔",
     "关于我们",
     "联系我们",
@@ -145,6 +149,105 @@ def _quality_summary(jobs: dict[str, Job]) -> tuple[int, bool]:
     return informative, low_quality
 
 
+_CLICK_NEXT_PAGE_JS = """
+() => {
+  const pager = '[class*="pagination" i], [class*="pager" i], [data-pagination]';
+  const navigation = 'header, footer, nav, [role="navigation"], [role="menu"]';
+  const isEnabled = (e) => e && !e.disabled &&
+    e.getAttribute('aria-disabled') !== 'true' &&
+    !/(^|\\s)(disabled|is-disabled)(\\s|$)/i.test(String(e.className || '')) &&
+    e.getClientRects().length > 0 &&
+    getComputedStyle(e).visibility !== 'hidden';
+
+  const textOf = e => (e.innerText || e.textContent || '').trim().replace(/\\s+/g, ' ').toLowerCase();
+  const isPager = e => !!e.closest(pager) || e.matches('a[rel="next"]');
+  const clickFirst = (els) => {
+    for (const e of els) {
+      if (!isEnabled(e)) continue;
+      const scoped = isPager(e);
+      if (e.closest(navigation) && !scoped) continue;
+      const a = e.closest('a[href]') || e.querySelector('a[href]');
+      let expectedUrl = null;
+      if (a) {
+        const raw = (a.getAttribute('href') || '').trim();
+        if (a.target && a.target !== '_self') continue;
+        if (raw && !raw.startsWith('#') && !/^javascript:/i.test(raw)) {
+          const target = new URL(raw, location.href);
+          if (target.origin !== location.origin) continue;
+          if (!scoped && target.pathname !== location.pathname) continue;
+          expectedUrl = target.href;
+        }
+      }
+      try {
+        e.click();
+        return {clicked: true, expectedUrl};
+      } catch (_) {}
+    }
+    return {clicked: false, expectedUrl: null};
+  };
+
+  const words = new Set(['下一页', '下页', '加载更多', 'next', 'load more']);
+  const textCandidates = [...document.querySelectorAll('button,a,[role="button"]')].filter(
+    e => words.has(textOf(e)) || (textOf(e) === '更多' && isPager(e))
+  );
+  let result = clickFirst(textCandidates);
+  if (result.clicked) return result;
+
+  const nextSelectors = [
+    'a[rel="next"]',
+    '[aria-label*="next" i]',
+    '.el-pagination .btn-next',
+    '.ant-pagination-next:not(.ant-pagination-disabled) a',
+    '.ant-pagination-next:not(.ant-pagination-disabled) button',
+    '.van-pagination__item--next:not(.van-pagination__item--disabled) button',
+    'li.next:not(.disabled) a',
+    '.pagination-next:not(.disabled) a',
+    '.pager-next:not(.disabled) a'
+  ];
+  for (const selector of nextSelectors) {
+    result = clickFirst([...document.querySelectorAll(selector)].filter(
+      e => isPager(e) || words.has(textOf(e))
+    ));
+    if (result.clicked) return result;
+  }
+
+  const currentCandidates = [...document.querySelectorAll(
+    '[aria-current="page"], .active, .current, .is-active, .selected'
+  )].filter(isPager);
+  for (const e of currentCandidates) {
+    const current = textOf(e);
+    if (!/^\\d+$/.test(current)) continue;
+    const target = String(Number(current) + 1);
+    const container = e.closest(pager);
+    if (!container) continue;
+    result = clickFirst([...container.querySelectorAll('a,button,li,[role="button"]')].filter(
+      candidate => textOf(candidate) === target
+    ));
+    if (result.clicked) return result;
+  }
+  return {clicked: false, expectedUrl: null};
+}
+"""
+
+
+def _same_listing_path(before: str, after: str) -> bool:
+    left, right = urlparse(before), urlparse(after)
+    return (left.scheme, left.netloc, left.path.rstrip("/")) == (
+        right.scheme, right.netloc, right.path.rstrip("/")
+    )
+
+
+def _pagination_stayed_on_listing(before: str, after: str, expected: str | None) -> bool:
+    if _same_listing_path(before, after):
+        return True
+    left, right = urlparse(before), urlparse(after)
+    return bool(
+        expected
+        and (left.scheme, left.netloc) == (right.scheme, right.netloc)
+        and _same_listing_path(expected, after)
+    )
+
+
 class GenericBrowserAdapter(BaseAdapter):
     name = "generic-browser"
     priority = 1
@@ -243,74 +346,41 @@ class GenericBrowserAdapter(BaseAdapter):
             if dismissed:
                 page.wait_for_timeout(700)
 
+            def collect_page_anchors() -> None:
+                try:
+                    anchors = page.locator("a[href]").all()
+                except Exception:
+                    anchors = []
+                for anchor in anchors:
+                    try:
+                        title = clean_text(anchor.inner_text())
+                        href = canonical_url(anchor.get_attribute("href") or "", page.url)
+                        if len(title) > 120 or not _looks_like_job_anchor(title, href):
+                            continue
+                        if options.keyword and options.keyword.lower() not in title.lower():
+                            continue
+                        jobs.setdefault(href, Job(id=href, title=title, url=href, source=host))
+                    except Exception:
+                        pass
+
             for page_index in range(min(options.max_pages, 20)):
                 before_jobs = len(jobs)
                 try:
                     dismiss_dynamic_overlays(page, max_rounds=2)
                     page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
                     page.wait_for_timeout(400)
-                    clicked = page.evaluate(
-                        """() => {
-                          const isEnabled = (e) =>
-                            e && !e.disabled &&
-                            e.getAttribute('aria-disabled') !== 'true' &&
-                            !/(^|\\s)(disabled|is-disabled)(\\s|$)/i.test(e.className || '');
-
-                          const clickFirst = (els) => {
-                            for (const e of els) {
-                              if (!isEnabled(e)) continue;
-                              try { e.click(); return true; } catch (_) {}
-                            }
-                            return false;
-                          };
-
-                          const words=['下一页','下页','更多','加载更多','Next','Load more'];
-                          const textCandidates=[...document.querySelectorAll('button,a')].filter(
-                            e => words.some(w => (e.innerText || '').trim().includes(w))
-                          );
-                          if (clickFirst(textCandidates)) return true;
-
-                          const nextSelectors=[
-                            'a[rel="next"]',
-                            '[aria-label*="next" i]',
-                            '.el-pagination .btn-next',
-                            '.ant-pagination-next:not(.ant-pagination-disabled) a',
-                            '.ant-pagination-next:not(.ant-pagination-disabled) button',
-                            '.van-pagination__item--next:not(.van-pagination__item--disabled) button',
-                            'li.next:not(.disabled) a',
-                            '.pagination-next:not(.disabled) a',
-                            '.pager-next:not(.disabled) a'
-                          ];
-                          for (const selector of nextSelectors) {
-                            if (clickFirst([...document.querySelectorAll(selector)])) return true;
-                          }
-
-                          const currentCandidates=[...document.querySelectorAll(
-                            '[aria-current="page"], .active, .current, .is-active, .selected'
-                          )];
-                          let current = null;
-                          for (const e of currentCandidates) {
-                            const n = parseInt((e.innerText || e.textContent || '').trim(), 10);
-                            if (Number.isFinite(n)) { current = n; break; }
-                          }
-                          if (current !== null) {
-                            const target = String(current + 1);
-                            const numeric=[...document.querySelectorAll('a,button,li')].filter(e => {
-                              const t=(e.innerText || e.textContent || '').trim();
-                              if (t !== target || !isEnabled(e)) return false;
-                              const parent=e.closest(
-                                '[class*="pagination" i], [class*="pager" i], nav, [role="navigation"]'
-                              );
-                              return !!parent;
-                            });
-                            if (clickFirst(numeric)) return true;
-                          }
-                          return false;
-                        }"""
-                    )
+                    collect_page_anchors()
+                    if len(jobs) >= options.max_jobs or page_index + 1 >= min(options.max_pages, 20):
+                        break
+                    before_url = page.url
+                    result = page.evaluate(_CLICK_NEXT_PAGE_JS)
+                    clicked = result["clicked"]
                     if clicked:
                         page.wait_for_timeout(700)
                         dismiss_dynamic_overlays(page, max_rounds=2)
+                        if not _pagination_stayed_on_listing(before_url, page.url, result["expectedUrl"]):
+                            warnings.append(f"browser paging left listing: {before_url} -> {page.url}")
+                            break
                     elif len(jobs) <= before_jobs:
                         break
                 except Exception as exc:  # noqa: BLE001
@@ -318,22 +388,6 @@ class GenericBrowserAdapter(BaseAdapter):
                     break
                 if len(jobs) >= options.max_jobs:
                     break
-
-            try:
-                anchors = page.locator("a[href]").all()
-            except Exception:
-                anchors = []
-            for anchor in anchors:
-                try:
-                    title = clean_text(anchor.inner_text())
-                    href = canonical_url(anchor.get_attribute("href") or "", page.url)
-                    if len(title) > 120 or not _looks_like_job_anchor(title, href):
-                        continue
-                    if options.keyword and options.keyword.lower() not in title.lower():
-                        continue
-                    jobs.setdefault(href, Job(id=href, title=title, url=href, source=host))
-                except Exception:
-                    pass
 
             informative_jobs, low_quality = _quality_summary(jobs)
             if low_quality:
