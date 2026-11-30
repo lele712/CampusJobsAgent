@@ -1,4 +1,8 @@
+import pytest
+
 from campus_jobs.adapters.generic_browser import (
+    _CLICK_NEXT_PAGE_JS,
+    _pagination_stayed_on_listing,
     _looks_like_job_anchor,
     _looks_like_job_object,
     _quality_summary,
@@ -64,3 +68,70 @@ def test_informative_jobs_are_not_low_quality():
     informative, low_quality = _quality_summary(jobs)
     assert informative == 3
     assert not low_quality
+
+
+def test_pagination_navigation_guard():
+    before = "https://example.com/campus/job.html"
+    assert _pagination_stayed_on_listing(before, before + "?page=2", None)
+    assert _pagination_stayed_on_listing(before, before + "#page=2", None)
+    assert not _pagination_stayed_on_listing(before, "https://example.com/campus/understand.html", None)
+    expected = "https://example.com/campus/jobs/page/2"
+    assert _pagination_stayed_on_listing(before, expected, expected)
+    assert not _pagination_stayed_on_listing(before, "https://other.example/jobs", expected)
+
+
+@pytest.fixture
+def browser_page():
+    playwright = pytest.importorskip("playwright.sync_api")
+    from campus_jobs.browser_support import chromium_launch_kwargs
+
+    with playwright.sync_playwright() as p:
+        try:
+            browser = p.chromium.launch(**chromium_launch_kwargs())
+        except playwright.Error as exc:
+            pytest.skip(f"Chromium unavailable: {exc}")
+        try:
+            page = browser.new_page()
+            yield page
+        finally:
+            browser.close()
+
+
+def test_pagination_does_not_click_learn_more(browser_page):
+    browser_page.set_content(
+        '<header><a href="https://example.com/understand.html">了解更多</a></header>'
+        '<a href="#company" onclick="window.clicked = true">公司简介</a>'
+        '<button onclick="window.clicked = true">了解更多</button>'
+    )
+    assert not browser_page.evaluate(_CLICK_NEXT_PAGE_JS)["clicked"]
+    assert not browser_page.evaluate("Boolean(window.clicked)")
+
+
+def test_pagination_clicks_actual_next_page(browser_page):
+    browser_page.set_content(
+        '<nav><a href="#about" onclick="window.wrong = true">了解更多</a></nav>'
+        '<div class="pagination"><button disabled>下一页</button>'
+        '<button onclick="window.correct = true">下一页</button></div>'
+    )
+    assert browser_page.evaluate(_CLICK_NEXT_PAGE_JS)["clicked"]
+    assert browser_page.evaluate("Boolean(window.correct)")
+    assert not browser_page.evaluate("Boolean(window.wrong)")
+
+
+def test_pagination_numeric_control(browser_page):
+    browser_page.set_content(
+        '<div class="pagination"><span class="active">1</span>'
+        '<button onclick="window.correct = true">2</button></div>'
+    )
+    assert browser_page.evaluate(_CLICK_NEXT_PAGE_JS)["clicked"]
+    assert browser_page.evaluate("Boolean(window.correct)")
+
+
+def test_pagination_rejects_hidden_and_navigation_controls(browser_page):
+    browser_page.set_content(
+        '<nav><button onclick="window.clicked = true">下一页</button></nav>'
+        '<button style="display:none" onclick="window.clicked = true">下一页</button>'
+        '<button onclick="window.clicked = true">更多</button>'
+    )
+    assert not browser_page.evaluate(_CLICK_NEXT_PAGE_JS)["clicked"]
+    assert not browser_page.evaluate("Boolean(window.clicked)")
