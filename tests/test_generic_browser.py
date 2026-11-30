@@ -135,3 +135,49 @@ def test_pagination_rejects_hidden_and_navigation_controls(browser_page):
     )
     assert not browser_page.evaluate(_CLICK_NEXT_PAGE_JS)["clicked"]
     assert not browser_page.evaluate("Boolean(window.clicked)")
+
+
+def test_crawl_collects_initial_and_next_page(browser_page, monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from campus_jobs.adapters import generic_browser
+    from campus_jobs.models import CrawlOptions
+
+    playwright = pytest.importorskip("playwright.sync_api")
+    start = "https://example.com/campus/job.html"
+    first = (
+        '<a href="/jobs/first">算法工程师</a>'
+        '<nav><a href="/understand.html">了解更多</a></nav>'
+        '<div class="pagination"><a href="?page=2">下一页</a></div>'
+    )
+    second = (
+        '<a href="/jobs/second">研发工程师</a>'
+        '<nav><a href="/understand.html">了解更多</a></nav>'
+    )
+
+    def serve(route):
+        if route.request.url == start:
+            route.fulfill(status=200, content_type="text/html; charset=utf-8", body=first)
+        elif route.request.url == start + "?page=2":
+            route.fulfill(status=200, content_type="text/html; charset=utf-8", body=second)
+        else:
+            route.abort()
+
+    browser_page.route("https://example.com/**", serve)
+    fake_browser = SimpleNamespace(
+        new_page=lambda **kwargs: browser_page,
+        close=lambda: None,
+    )
+
+    @contextmanager
+    def use_existing_browser():
+        yield SimpleNamespace(chromium=SimpleNamespace(launch=lambda **kwargs: fake_browser))
+
+    monkeypatch.setattr(playwright, "sync_playwright", use_existing_browser)
+    monkeypatch.setattr(generic_browser, "assert_public_url", lambda url: None)
+    result = generic_browser.GenericBrowserAdapter().crawl(
+        start, CrawlOptions(max_pages=3, browser_wait_ms=0)
+    )
+    assert {job.title for job in result.jobs} == {"算法工程师", "研发工程师"}
+    assert browser_page.url == start + "?page=2"
