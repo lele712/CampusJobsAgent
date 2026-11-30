@@ -172,7 +172,8 @@ _CLICK_NEXT_PAGE_JS = """
         const raw = (a.getAttribute('href') || '').trim();
         if (a.target && a.target !== '_self') continue;
         if (raw && !raw.startsWith('#') && !/^javascript:/i.test(raw)) {
-          const target = new URL(raw, location.href);
+          let target;
+          try { target = new URL(raw, location.href); } catch (_) { continue; }
           if (target.origin !== location.origin) continue;
           if (!scoped && target.pathname !== location.pathname) continue;
           expectedUrl = target.href;
@@ -364,9 +365,9 @@ class GenericBrowserAdapter(BaseAdapter):
                         pass
 
             for page_index in range(min(options.max_pages, 20)):
-                before_jobs = len(jobs)
                 try:
                     dismiss_dynamic_overlays(page, max_rounds=2)
+                    collect_page_anchors()
                     page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
                     page.wait_for_timeout(400)
                     collect_page_anchors()
@@ -381,7 +382,7 @@ class GenericBrowserAdapter(BaseAdapter):
                         if not _pagination_stayed_on_listing(before_url, page.url, result["expectedUrl"]):
                             warnings.append(f"browser paging left listing: {before_url} -> {page.url}")
                             break
-                    elif len(jobs) <= before_jobs:
+                    else:
                         break
                 except Exception as exc:  # noqa: BLE001
                     warnings.append(f"browser paging stopped at page {page_index + 1}: {type(exc).__name__}: {exc}")
